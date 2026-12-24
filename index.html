@@ -1,0 +1,1054 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>ARMBENCH</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #0D1017; }
+    canvas#scene3d { display: block; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { DragControls } from "three/addons/controls/DragControls.js";
+
+    // ---- CORE ----
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0D1017);
+    const camera = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.01, 100);
+    camera.position.set(0.4, 0.4, 0.4);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(devicePixelRatio);
+    renderer.domElement.id = "scene3d";
+    document.body.appendChild(renderer.domElement);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 0.15, 0);
+    scene.add(new THREE.GridHelper(1, 20, 0x4FB8FF, 0x222a35));
+    scene.add(new THREE.AxesHelper(0.2));
+    scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+    const dl = new THREE.DirectionalLight(0xffffff, 0.8); dl.position.set(1,2,1); scene.add(dl);
+
+    // ---- THE ARM ----
+    const ARM = [
+      { name: "base",     axis: "y", len: 0.06, min: -90,  max: 90,  mass: 0.20 },
+      { name: "shoulder", axis: "z", len: 0.10, min: -45,  max: 90,  mass: 0.18 },
+      { name: "elbow",    axis: "z", len: 0.09, min: -120, max: 120, mass: 0.12 },
+      { name: "wrist",    axis: "z", len: 0.06, min: -90,  max: 90,  mass: 0.08 },
+      { name: "gripper",  axis: "y", len: 0.04, min: -90,  max: 90,  mass: 0.06 },
+    ];
+    const joints = [];
+    let parent = scene, parentLen = 0;
+    for (const spec of ARM) {
+      const joint = new THREE.Group();
+      joint.position.y = parentLen; parent.add(joint);
+      const link = new THREE.Mesh(new THREE.BoxGeometry(0.03, spec.len, 0.03),
+        new THREE.MeshStandardMaterial({ color: 0xFF8A3D }));
+      link.position.y = spec.len/2; joint.add(link);
+      spec.linkMesh = link;
+      joint.add(new THREE.Mesh(new THREE.SphereGeometry(0.018),
+        new THREE.MeshStandardMaterial({ color: 0x4FB8FF })));
+      joint.userData = spec; spec.target = 0; spec.vel = 0; spec.integ = 0;
+      joints.push(joint); parent = joint; parentLen = spec.len;
+    }
+
+    // ---- END-EFFECTOR ----
+    const lastSpec = ARM[ARM.length-1];
+    const endEffector = new THREE.Object3D();
+    endEffector.position.y = lastSpec.len;
+    joints[joints.length-1].add(endEffector);
+    endEffector.add(new THREE.Mesh(new THREE.SphereGeometry(0.012),
+      new THREE.MeshStandardMaterial({ color: 0x4ED6A0 })));
+
+    // ---- IK TARGET ----
+    const target = new THREE.Mesh(new THREE.SphereGeometry(0.02),
+      new THREE.MeshStandardMaterial({ color: 0xFF4D6D }));
+    target.position.set(0.12, 0.22, 0.0); scene.add(target);
+    const drag = new DragControls([target], camera, renderer.domElement);
+    drag.addEventListener("dragstart", () => controls.enabled = false);
+    drag.addEventListener("dragend",   () => controls.enabled = true);
+
+    // ---- INVERSE KINEMATICS: CCD and Jacobian (damped least squares) ----
+    const IK  = { enabled:false, method:"dls", iterations:10, tolerance:0.003 };
+    const IKJ = { lambda:0.03, iterations:25, maxStep:0.15 };   // Jacobian solver settings
+    const _p=new THREE.Vector3(),_tip=new THREE.Vector3(),_tgt=new THREE.Vector3();
+    const _axis=new THREE.Vector3(),_toTip=new THREE.Vector3(),_toTgt=new THREE.Vector3();
+    const _cross=new THREE.Vector3(),_q=new THREE.Quaternion();
+    const localAxis=(l)=>l==="y"?new THREE.Vector3(0,1,0):new THREE.Vector3(0,0,1);
+
+    // CCD: fix one joint at a time, tip → base, repeat
+    function ccdSolve(goal){
+      for (let it=0; it<IK.iterations; it++) {
+        let done=false;
+        for (let i=joints.length-1;i>=0;i--){
+          const joint=joints[i],spec=joint.userData,letter=spec.axis;
+          endEffector.getWorldPosition(_tip);
+          if(_tip.distanceTo(goal)<IK.tolerance){done=true;break;}
+          joint.getWorldPosition(_p); joint.getWorldQuaternion(_q);
+          _axis.copy(localAxis(letter)).applyQuaternion(_q).normalize();
+          _toTip.copy(_tip).sub(_p); _toTgt.copy(goal).sub(_p);
+          _toTip.addScaledVector(_axis,-_toTip.dot(_axis));
+          _toTgt.addScaledVector(_axis,-_toTgt.dot(_axis));
+          if(_toTip.lengthSq()<1e-8||_toTgt.lengthSq()<1e-8) continue;
+          _toTip.normalize(); _toTgt.normalize();
+          _cross.crossVectors(_toTip,_toTgt);
+          const ang=Math.atan2(_cross.dot(_axis),_toTip.dot(_toTgt));
+          joint.rotation[letter]+=ang;
+          let d=THREE.MathUtils.radToDeg(joint.rotation[letter]);
+          d=Math.max(spec.min,Math.min(spec.max,d));
+          joint.rotation[letter]=THREE.MathUtils.degToRad(d);
+          joint.updateMatrixWorld(true);
+        }
+        if(done)break;
+      }
+    }
+
+    // Jacobian column i = tip velocity if joint i turns at 1 rad/s:  J_i = w_i × (tip − joint_i)
+    const _jpos=new THREE.Vector3(), _jq=new THREE.Quaternion();
+    function jacobianColumns(tip){
+      return joints.map(j=>{
+        j.getWorldPosition(_jpos); j.getWorldQuaternion(_jq);
+        const w=localAxis(j.userData.axis).applyQuaternion(_jq).normalize();
+        const r=tip.clone().sub(_jpos);
+        return new THREE.Vector3().crossVectors(w, r);
+      });
+    }
+    // J·Jᵀ (3×3) + λ²·I
+    function JJt(cols, lambda){
+      const M=[[0,0,0],[0,0,0],[0,0,0]];
+      for(const c of cols){ const v=[c.x,c.y,c.z];
+        for(let r=0;r<3;r++) for(let k=0;k<3;k++) M[r][k]+=v[r]*v[k]; }
+      for(let d=0;d<3;d++) M[d][d]+=lambda*lambda;
+      return M;
+    }
+    const det3=(M)=> M[0][0]*(M[1][1]*M[2][2]-M[1][2]*M[2][1])
+                   - M[0][1]*(M[1][0]*M[2][2]-M[1][2]*M[2][0])
+                   + M[0][2]*(M[1][0]*M[2][1]-M[1][1]*M[2][0]);
+    // Cramer's rule: x_k = det(M with column k replaced by b) / det(M)
+    function solve3(M, b){
+      const D=det3(M);
+      if(Math.abs(D)<1e-18) return [0,0,0];
+      return [0,1,2].map(k=>det3(M.map((row,r)=>row.map((v,c)=>c===k?b[r]:v)))/D);
+    }
+    // Damped least squares:  Δθ = Jᵀ (J Jᵀ + λ² I)⁻¹ e
+    function dlsSolve(goal){
+      for(let it=0; it<IKJ.iterations; it++){
+        scene.updateMatrixWorld(true);
+        endEffector.getWorldPosition(_tip);
+        const e=goal.clone().sub(_tip);
+        if(e.length()<IK.tolerance) break;
+        const cols=jacobianColumns(_tip);
+        const y=solve3(JJt(cols, IKJ.lambda), [e.x,e.y,e.z]);   // solve (JJᵀ+λ²I)·y = e
+        const yv=new THREE.Vector3(y[0],y[1],y[2]);
+        joints.forEach((j,i)=>{                                  // Δθ = Jᵀ·y  (all joints at once)
+          const s=j.userData;
+          let dth=cols[i].dot(yv);
+          dth=Math.max(-IKJ.maxStep, Math.min(IKJ.maxStep, dth));
+          let d=THREE.MathUtils.radToDeg(j.rotation[s.axis]+dth);
+          d=Math.max(s.min, Math.min(s.max, d));
+          j.rotation[s.axis]=THREE.MathUtils.degToRad(d);
+        });
+      }
+    }
+    // manipulability w = √det(J Jᵀ): ~0 means the arm is near a singular pose
+    function manipulability(){
+      scene.updateMatrixWorld(true);
+      endEffector.getWorldPosition(_tip);
+      return Math.sqrt(Math.max(0, det3(JJt(jacobianColumns(_tip), 0))));
+    }
+    // solve to any world point; the answer becomes the joints' TARGETS (physics drives them there)
+    function solveIKTo(goal){
+      const saved = joints.map(j=>j.rotation[j.userData.axis]);
+      if(IK.method==="dls") dlsSolve(goal); else ccdSolve(goal);
+      joints.forEach((j,i)=>{ j.userData.target=j.rotation[j.userData.axis];
+        j.rotation[j.userData.axis]=saved[i]; });
+      scene.updateMatrixWorld(true);
+    }
+    function solveIK(){ target.getWorldPosition(_tgt); solveIKTo(_tgt.clone()); }
+
+    // ---- PID ----
+    const PID = { kp:120, ki:0, kd:8, iClamp:40 };
+
+    // ---- GRAVITY + CONTROLLER MODE ----
+    const GRAV = { g:9.81, scale:1.0 };
+    const DYN  = { mode:"ct" };            // "ct" computed torque · "pidg" PID + gravity comp · "pid" PID only
+
+    // ---- RIGID-BODY DYNAMICS:  M(q)·q̈ + C(q,q̇)·q̇ + G(q) = τ ----
+    // Recursive Newton–Euler (RNEA): given joint angles q, speeds q̇ and accelerations q̈,
+    // return the torque τ each motor must produce. Built only from F = m·a and τ = I·α + ω×(I·ω).
+    // Everything is expressed in world coordinates.
+    const LINK_W = 0.03;                                   // link cross-section (m)
+    // inertia of a solid box link about its own centre of mass, in the link's frame
+    function linkInertia(spec){
+      const m=spec.mass, h=spec.len, w=LINK_W, d=LINK_W;
+      return new THREE.Matrix3().set(
+        m*(h*h+d*d)/12, 0, 0,
+        0, m*(w*w+d*d)/12, 0,
+        0, 0, m*(w*w+h*h)/12);
+    }
+    // geometry of the current pose: joint positions p, axes z, centres of mass c, world inertias Iw
+    function kinState(){
+      scene.updateMatrixWorld(true);
+      const K={ p:[], z:[], c:[], Iw:[], pEnd:[] };
+      joints.forEach((j)=>{
+        const s=j.userData;
+        const R=new THREE.Matrix3().setFromMatrix4(j.matrixWorld);
+        K.p.push(j.getWorldPosition(new THREE.Vector3()));
+        K.z.push(localAxis(s.axis).applyMatrix3(R).normalize());
+        K.c.push(j.localToWorld(new THREE.Vector3(0, s.len/2, 0)));
+        K.pEnd.push(j.localToWorld(new THREE.Vector3(0, s.len, 0)));
+        const Il = s.Il || (s.Il = linkInertia(s));
+        K.Iw.push(new THREE.Matrix3().multiplyMatrices(R, Il).multiply(R.clone().transpose()));
+      });
+      return K;
+    }
+    // τ = RNEA(q̇, q̈, gravity). Gravity enters as an upward acceleration of the base
+    // (standard trick: accelerating the base up at g looks, to the arm, exactly like gravity down).
+    function rnea(K, qd, qdd, g){
+      const n=joints.length;
+      const w=new THREE.Vector3(), al=new THREE.Vector3();          // angular velocity & acceleration
+      const ap=new THREE.Vector3(0, g, 0);                            // linear acceleration of joint origin
+      const ac=[], F=[], N=[];
+      for(let i=0;i<n;i++){
+        if(i>0){                                                      // carry acceleration from previous joint
+          const r=K.p[i].clone().sub(K.p[i-1]);
+          ap.add(al.clone().cross(r)).add(w.clone().cross(w.clone().cross(r)));
+        }
+        const zq=K.z[i].clone().multiplyScalar(qd[i]);
+        al.add(K.z[i].clone().multiplyScalar(qdd[i])).add(w.clone().cross(zq));   // uses ω of previous link
+        w.add(zq);
+        const rc=K.c[i].clone().sub(K.p[i]);
+        const a=ap.clone().add(al.clone().cross(rc)).add(w.clone().cross(w.clone().cross(rc)));
+        const m=joints[i].userData.mass;
+        ac.push(a);
+        F.push(a.clone().multiplyScalar(m));                          // F = m·a  (at the centre of mass)
+        const Iw=K.Iw[i];
+        N.push(al.clone().applyMatrix3(Iw).add(w.clone().cross(w.clone().applyMatrix3(Iw))));  // I·α + ω×(I·ω)
+      }
+      const tau=new Array(n).fill(0);
+      const f=new THREE.Vector3(), nm=new THREE.Vector3();          // force & moment from the child link
+      for(let i=n-1;i>=0;i--){
+        const rChild=K.pEnd[i].clone().sub(K.p[i]);
+        const rc=K.c[i].clone().sub(K.p[i]);
+        nm.add(rChild.cross(f)).add(rc.cross(F[i])).add(N[i]);       // moments about this joint
+        f.add(F[i]);
+        tau[i]=nm.dot(K.z[i]);                                        // the motor supplies the part along its axis
+      }
+      return tau;
+    }
+    const zeros=()=>new Array(joints.length).fill(0);
+    // mass matrix: column j = torques needed for q̈ = e_j with no motion and no gravity
+    function massMatrix(K){
+      const n=joints.length, M=[];
+      for(let r=0;r<n;r++) M.push(new Array(n).fill(0));
+      for(let j=0;j<n;j++){
+        const e=zeros(); e[j]=1;
+        const col=rnea(K, zeros(), e, 0);
+        for(let r=0;r<n;r++) M[r][j]=col[r];
+      }
+      return M;
+    }
+    // solve A·x = b (Gaussian elimination with partial pivoting)
+    function solveLinear(A, b){
+      const n=b.length, M=A.map((row,i)=>[...row, b[i]]);
+      for(let c=0;c<n;c++){
+        let piv=c;
+        for(let r=c+1;r<n;r++) if(Math.abs(M[r][c])>Math.abs(M[piv][c])) piv=r;
+        [M[c],M[piv]]=[M[piv],M[c]];
+        for(let r=c+1;r<n;r++){
+          const k=M[r][c]/M[c][c];
+          for(let cc=c;cc<=n;cc++) M[r][cc]-=k*M[c][cc];
+        }
+      }
+      const x=new Array(n).fill(0);
+      for(let r=n-1;r>=0;r--){
+        let s=M[r][n];
+        for(let cc=r+1;cc<n;cc++) s-=M[r][cc]*x[cc];
+        x[r]=s/M[r][r];
+      }
+      return x;
+    }
+    // ---- CONTROLLERS + PHYSICS STEP ----
+    // u = the acceleration each joint "wants":  Kp·e + Ki·∫e + Kd·ė  (+ q̈_desired with feed-forward)
+    //   pid  : τ = diag(M)·u              each motor knows only its own inertia
+    //   pidg : τ = diag(M)·u + G(q)        … plus it cancels gravity
+    //   ct   : τ = M(q)·(q̈_d + u) + C·q̇ + G   computed torque: the full model
+    let DYN_STATE = { tau: new Array(joints.length).fill(0), G: new Array(joints.length).fill(0) };
+    function stepDynamics(dt){
+      const n=joints.length;
+      const q=joints.map(j=>j.rotation[j.userData.axis]);
+      const qd=joints.map(j=>j.userData.vel);
+      const K=kinState();
+      const g=GRAV.g*GRAV.scale;
+      const M=massMatrix(K);
+      const h=rnea(K, qd, zeros(), g);              // C·q̇ + G
+      const G=rnea(K, zeros(), zeros(), g);         // G alone
+      const ct=DYN.mode==="ct";
+      // A = the inertia the controller multiplies by: full M (ct) or only its diagonal (pid, pidg)
+      const A=M.map((row,i)=>row.map((v,k)=> ct||i===k ? v : 0));
+      const mulA=(x)=>A.map(row=>row.reduce((acc,v,k)=>acc+v*x[k],0));
+      // PID modes ignore coupling, which can make them overreact between samples; for them the
+      // PD terms are solved implicitly (at the new speed). Computed torque is exact, so it stays explicit.
+      const implicit=!ct;
+      const uNoD=joints.map((j,i)=>{
+        const s=j.userData;
+        const e=s.target-q[i];
+        s.integ+=e*dt; s.integ=Math.max(-PID.iClamp,Math.min(PID.iClamp,s.integ));
+        const vRef = ct ? (s.tdot||0) : 0;
+        const aRef = ct ? (s.tddot||0) : 0;
+        return aRef + PID.kp*e + PID.ki*s.integ + PID.kd*(vRef - (implicit?0:qd[i]));
+      });
+      const extra = ct ? h : (DYN.mode==="pidg" ? G : zeros());
+      // torque actually commanded this step (for display)
+      const tau=mulA(uNoD.map((x,i)=>x-(implicit?PID.kd*qd[i]:0))).map((t,i)=>t+extra[i]);
+      // the arm's true response:  M·q̈ = τ − C·q̇ − G,  stepped as
+      //   (M + dt·(Kd + dt·Kp)·A)·q̇_new = M·q̇ + dt·(A·u + extra − h)     (implicit part only for PID modes)
+      const LHS = implicit ? M.map((row,i)=>row.map((v,k)=>v+dt*(PID.kd+dt*PID.kp)*A[i][k])) : M;
+      const Au=mulA(uNoD);
+      const Mq=M.map(row=>row.reduce((acc,v,k)=>acc+v*qd[k],0));
+      const vNew=solveLinear(LHS, Mq.map((x,i)=>x+dt*(Au[i]+extra[i]-h[i])));
+      joints.forEach((j,i)=>{
+        const s=j.userData;
+        s.vel=vNew[i];
+        let deg=THREE.MathUtils.radToDeg(q[i]+s.vel*dt);
+        if(deg<s.min){deg=s.min; s.vel=0;}
+        if(deg>s.max){deg=s.max; s.vel=0;}
+        j.rotation[s.axis]=THREE.MathUtils.degToRad(deg);
+      });
+      DYN_STATE={ tau, G, M };
+    }
+    // ---- END DYNAMICS ----
+
+    function stepPhysics(dt){ stepDynamics(dt); }
+    let _last=performance.now(), _acc=0; const PHYS_DT=1/480;     // physics at 480 Hz
+    const SAMPLE_EVERY=4; let _stepCount=0;                    // plot/metrics sample at 120 Hz
+
+    // ---- COLLISION DETECTION (capsule model) ----
+    const COLL = { block:true, ground:false, self:false };
+    const LINK_R = 0.016;
+    const clamp01 = (v)=>Math.max(0,Math.min(1,v));
+    function segSegDist(p1,q1,p2,q2){
+      const d1=q1.clone().sub(p1), d2=q2.clone().sub(p2), r=p1.clone().sub(p2);
+      const a=d1.dot(d1), e=d2.dot(d2), f=d2.dot(r); let s,t;
+      if(a<=1e-9&&e<=1e-9) return r.length();
+      if(a<=1e-9){ s=0; t=clamp01(f/e); }
+      else{ const c=d1.dot(r);
+        if(e<=1e-9){ t=0; s=clamp01(-c/a); }
+        else{ const b=d1.dot(d2), den=a*e-b*b;
+          s=den>1e-9?clamp01((b*f-c*e)/den):0;
+          t=(b*s+f)/e;
+          if(t<0){t=0;s=clamp01(-c/a);} else if(t>1){t=1;s=clamp01((b-c)/a);} } }
+      const c1=p1.clone().add(d1.multiplyScalar(s));
+      const c2=p2.clone().add(d2.multiplyScalar(t));
+      return c1.distanceTo(c2);
+    }
+    function checkCollisions(){
+      scene.updateMatrixWorld(true);
+      const pts=joints.map(j=>j.getWorldPosition(new THREE.Vector3()));
+      const eff=endEffector.getWorldPosition(new THREE.Vector3());
+      const seg=[];
+      for(let i=0;i<joints.length;i++) seg.push([pts[i], i<joints.length-1?pts[i+1]:eff]);
+      const hit=new Array(joints.length).fill(false);
+      let ground=false, self=false;
+      for(let i=1;i<seg.length;i++){
+        if(Math.min(seg[i][0].y,seg[i][1].y)-LINK_R<0){ hit[i]=true; ground=true; }
+      }
+      for(let i=0;i<seg.length;i++) for(let k=i+2;k<seg.length;k++){
+        if(segSegDist(seg[i][0],seg[i][1],seg[k][0],seg[k][1])<LINK_R*2){ hit[i]=hit[k]=true; self=true; }
+      }
+      let obst=false;
+      for(let b=0;b<OBSTACLES.length;b++) for(let i=0;i<seg.length;i++)
+        if(segBoxHit(seg[i][0],seg[i][1],OBSTACLES[b],LINK_R)){ hit[i]=true; obst=true; }
+      return {hit, ground, self, obst, any:ground||self||obst};
+    }
+
+    // ---- OBSTACLES ----
+    const OBSTACLES = [];
+    function addObstacle(pos, size){
+      const m=new THREE.Mesh(new THREE.BoxGeometry(size.x,size.y,size.z),
+        new THREE.MeshStandardMaterial({ color:0x6C7A8C, transparent:true, opacity:0.75 }));
+      m.position.copy(pos); m.userData.half=size.clone().multiplyScalar(0.5);
+      scene.add(m); OBSTACLES.push(m); return m;
+    }
+    function clearObstacles(){ OBSTACLES.forEach(o=>{ scene.remove(o); o.geometry.dispose(); o.material.dispose(); }); OBSTACLES.length=0; }
+    // distance from a point to a (possibly rotated) box, 0 inside
+    const _lp=new THREE.Vector3(), _inv=new THREE.Matrix4();
+    function pointBoxDist(p, box){
+      _inv.copy(box.matrixWorld).invert();
+      _lp.copy(p).applyMatrix4(_inv);
+      const h=box.userData.half;
+      const dx=Math.max(Math.abs(_lp.x)-h.x,0), dy=Math.max(Math.abs(_lp.y)-h.y,0), dz=Math.max(Math.abs(_lp.z)-h.z,0);
+      return Math.sqrt(dx*dx+dy*dy+dz*dz);
+    }
+    // a link (capsule) hits a box if any sample along its axis comes within the link radius
+    const _sp=new THREE.Vector3();
+    function segBoxHit(a, b, box, radius){
+      const N=10;
+      for(let i=0;i<=N;i++){
+        _sp.lerpVectors(a,b,i/N);
+        if(pointBoxDist(_sp,box)<radius) return true;
+      }
+      return false;
+    }
+
+    // ---- MOTION PLANNING: RRT in joint space ----
+    const PLAN = { stepSize:0.25, goalBias:0.1, maxNodes:4000, edgeRes:0.08, showTree:true,
+                   lastNodes:0, lastMs:0, lastWaypoints:0, status:"idle" };
+    const qLimits = () => joints.map(j=>[THREE.MathUtils.degToRad(j.userData.min), THREE.MathUtils.degToRad(j.userData.max)]);
+    const getConfig = () => joints.map(j=>j.rotation[j.userData.axis]);
+    function setConfig(q){ joints.forEach((j,i)=>{ j.rotation[j.userData.axis]=q[i]; }); scene.updateMatrixWorld(true); }
+    // the arm's links as world-space segments, for the pose currently set
+    function linkSegments(){
+      const pts=joints.map(j=>j.getWorldPosition(new THREE.Vector3()));
+      const eff=endEffector.getWorldPosition(new THREE.Vector3());
+      const seg=[];
+      for(let i=0;i<joints.length;i++) seg.push([pts[i], i<joints.length-1?pts[i+1]:eff]);
+      return seg;
+    }
+    // is configuration q in collision? self, ground or any obstacle. Restores the pose afterwards.
+    function configCollides(q){
+      const saved=getConfig();
+      setConfig(q);
+      const seg=linkSegments();
+      let hit=false;
+      for(let i=1;i<seg.length && !hit;i++)                        // ground (the base is mounted on it)
+        if(Math.min(seg[i][0].y,seg[i][1].y)-LINK_R<0) hit=true;
+      for(let i=0;i<seg.length && !hit;i++)                        // self, non-adjacent links only
+        for(let k=i+2;k<seg.length && !hit;k++)
+          if(segSegDist(seg[i][0],seg[i][1],seg[k][0],seg[k][1])<LINK_R*2) hit=true;
+      for(let b=0;b<OBSTACLES.length && !hit;b++)                  // obstacles
+        for(let i=0;i<seg.length && !hit;i++)
+          if(segBoxHit(seg[i][0],seg[i][1],OBSTACLES[b],LINK_R)) hit=true;
+      setConfig(saved);
+      return hit;
+    }
+    // is the straight line from qa to qb collision-free? checked at edgeRes spacing
+    function edgeFree(qa, qb){
+      const d=cDist(qa,qb), steps=Math.max(1,Math.ceil(d/PLAN.edgeRes));
+      for(let s=1;s<=steps;s++){
+        const t=s/steps;
+        if(configCollides(qa.map((v,i)=>v+(qb[i]-v)*t))) return false;
+      }
+      return true;
+    }
+    const cDist=(a,b)=>Math.hypot(...a.map((v,i)=>v-b[i]));
+    function sampleConfig(){ return qLimits().map(([lo,hi])=>lo+Math.random()*(hi-lo)); }
+    function steer(from, to, step){
+      const d=cDist(from,to);
+      if(d<=step) return to.slice();
+      return from.map((v,i)=>v+(to[i]-v)*step/d);
+    }
+    // RRT: grow a tree of collision-free configurations from the start until one reaches the goal
+    function rrtPlan(qStart, qGoal){
+      const t0=performance.now();
+      if(configCollides(qStart)) return { ok:false, why:"start pose is in collision" };
+      if(configCollides(qGoal))  return { ok:false, why:"goal pose is in collision" };
+      const nodes=[qStart.slice()], parents=[-1];
+      let goalIdx=-1;
+      for(let n=0;n<PLAN.maxNodes && goalIdx<0;n++){
+        const qRand = Math.random()<PLAN.goalBias ? qGoal : sampleConfig();   // bias the search toward the goal
+        let best=0, bestD=Infinity;                                            // nearest node in the tree
+        for(let i=0;i<nodes.length;i++){ const d=cDist(nodes[i],qRand); if(d<bestD){bestD=d;best=i;} }
+        const qNew=steer(nodes[best], qRand, PLAN.stepSize);
+        if(!edgeFree(nodes[best], qNew)) continue;
+        nodes.push(qNew); parents.push(best);
+        if(cDist(qNew,qGoal)<PLAN.stepSize && edgeFree(qNew,qGoal)){           // can we finish from here?
+          nodes.push(qGoal.slice()); parents.push(nodes.length-2); goalIdx=nodes.length-1;
+        }
+      }
+      PLAN.lastNodes=nodes.length; PLAN.lastMs=performance.now()-t0;
+      if(goalIdx<0) return { ok:false, why:"no path found", nodes, parents };
+      const path=[]; for(let i=goalIdx;i>=0;i=parents[i]) path.unshift(nodes[i]);
+      return { ok:true, path, nodes, parents };
+    }
+    // shortcut smoothing: repeatedly try to replace a detour with a straight line
+    function shortcut(path, rounds){
+      let p=path.map(q=>q.slice());
+      for(let r=0;r<rounds && p.length>2;r++){
+        const i=Math.floor(Math.random()*(p.length-2));
+        const j=i+2+Math.floor(Math.random()*(p.length-i-2));
+        if(j<p.length && edgeFree(p[i],p[j])) p.splice(i+1, j-i-1);
+      }
+      return p;
+    }
+    // ---- END PLANNER ----
+
+
+    // ---- TRAJECTORY PLANNING (trapezoidal time-scaling) ----
+    function sOfTau(tau, a){
+      a = Math.min(0.5, Math.max(0.01, a));
+      const v = 1/(1-a);
+      if (tau < a)      return v*tau*tau/(2*a);
+      if (tau < 1-a)    return v*(tau - a/2);
+      const td = 1-tau; return 1 - v*td*td/(2*a);
+    }
+    // ds/dτ and d²s/dτ² of the same profile: give the desired joint speed and acceleration (feed-forward)
+    function dsOfTau(tau, a){
+      a = Math.min(0.5, Math.max(0.01, a));
+      const v = 1/(1-a);
+      if (tau < a)   return [v*tau/a,     v/a];
+      if (tau < 1-a) return [v,           0];
+      return               [v*(1-tau)/a, -v/a];
+    }
+    function clearFeedForward(){ joints.forEach(j=>{ j.userData.tdot=0; j.userData.tddot=0; }); }
+    const WAY = { queue:[] };                       // remaining waypoints of a planned path (degrees)
+    const TRAJ = { active:false, loop:false, t:0, T:1, a:0.3, vmax:60, from:null, to:null, goingTo:"B" };
+    let poseA=null, poseB=null;
+    const curActualDeg = () => joints.map(j=>THREE.MathUtils.radToDeg(j.rotation[j.userData.axis]));
+    const curTargetDeg = () => joints.map(j=>THREE.MathUtils.radToDeg(j.userData.target));
+    function startLeg(toArr){
+      TRAJ.from = curTargetDeg();
+      TRAJ.to = toArr.slice();
+      let maxMove=0;
+      for(let i=0;i<joints.length;i++) maxMove=Math.max(maxMove, Math.abs(TRAJ.to[i]-TRAJ.from[i]));
+      TRAJ.T = Math.max(0.4, maxMove / TRAJ.vmax);
+      TRAJ.t = 0; TRAJ.active = true;
+    }
+
+    // ---- CARTESIAN STRAIGHT-LINE MOTION (tip moves along a line, IK every frame) ----
+    const CART = { active:false, t:0, T:1, speed:0.08, from:new THREE.Vector3(), to:new THREE.Vector3() };
+    const guideGeo=new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+    const guideLine=new THREE.Line(guideGeo, new THREE.LineDashedMaterial({ color:0x4FB8FF, dashSize:0.01, gapSize:0.006 }));
+    guideLine.visible=false; scene.add(guideLine);
+    function startCartesian(){
+      endEffector.getWorldPosition(CART.from); target.getWorldPosition(CART.to);
+      const dist=CART.from.distanceTo(CART.to);
+      CART.T=Math.max(0.4, dist/CART.speed); CART.t=0; CART.active=true;
+      guideGeo.setFromPoints([CART.from.clone(), CART.to.clone()]);
+      guideLine.computeLineDistances(); guideLine.visible=true;
+    }
+
+    // ---- TIP TRAIL (shows the path the tip actually took) ----
+    const TRAIL = { on:true, N:600 };
+    const trailPos=new Float32Array(TRAIL.N*3);
+    const trailGeo=new THREE.BufferGeometry();
+    trailGeo.setAttribute("position", new THREE.BufferAttribute(trailPos, 3));
+    trailGeo.setDrawRange(0, 0);
+    const trailLine=new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color:0x4ED6A0, transparent:true, opacity:0.65 }));
+    trailLine.frustumCulled=false; scene.add(trailLine);
+    let trailCount=0;
+    const _trailP=new THREE.Vector3(), _lastTrail=new THREE.Vector3();
+    function pushTrail(p){
+      if(trailCount<TRAIL.N){ trailPos.set([p.x,p.y,p.z], trailCount*3); trailCount++; }
+      else { trailPos.copyWithin(0, 3); trailPos.set([p.x,p.y,p.z], (TRAIL.N-1)*3); }
+      trailGeo.setDrawRange(0, trailCount);
+      trailGeo.attributes.position.needsUpdate=true;
+    }
+    function clearTrail(){ trailCount=0; trailGeo.setDrawRange(0, 0); }
+
+    // ---- PLANNER VISUALS ----
+    const treeGeo=new THREE.BufferGeometry();
+    const treeLines=new THREE.LineSegments(treeGeo,
+      new THREE.LineBasicMaterial({ color:0x9C6CFF, transparent:true, opacity:0.35 }));
+    treeLines.frustumCulled=false; scene.add(treeLines);
+    const pathGeo=new THREE.BufferGeometry();
+    const pathLine=new THREE.Line(pathGeo, new THREE.LineBasicMaterial({ color:0xFFD166, linewidth:2 }));
+    pathLine.frustumCulled=false; scene.add(pathLine);
+    function tipAt(q){ const saved=getConfig(); setConfig(q);
+      const t=endEffector.getWorldPosition(new THREE.Vector3()); setConfig(saved); return t; }
+    function drawTree(nodes, parents){                 // every tree edge, drawn as tip-to-tip
+      if(!nodes||!PLAN.showTree){ treeGeo.setAttribute("position",new THREE.BufferAttribute(new Float32Array(0),3)); return; }
+      const tips=nodes.map(tipAt), pos=new Float32Array((nodes.length-1)*6);
+      let k=0;
+      for(let i=1;i<nodes.length;i++){ const a=tips[parents[i]], b=tips[i];
+        pos.set([a.x,a.y,a.z,b.x,b.y,b.z], k); k+=6; }
+      treeGeo.setAttribute("position", new THREE.BufferAttribute(pos,3));
+    }
+    function drawPath(path){
+      if(!path){ pathGeo.setAttribute("position",new THREE.BufferAttribute(new Float32Array(0),3)); return; }
+      const dense=[];
+      for(let i=0;i+1<path.length;i++) for(let s=0;s<12;s++)
+        dense.push(tipAt(path[i].map((v,k)=>v+(path[i+1][k]-v)*s/12)));
+      dense.push(tipAt(path.at(-1)));
+      pathGeo.setFromPoints(dense);
+    }
+    function clearPlanVisuals(){ drawTree(null); drawPath(null); }
+
+    // ---- PLAN AND EXECUTE ----
+    // goal configuration: run the Jacobian IK to the red ball, retrying from random poses
+    // if the pose it lands in happens to be in collision
+    function goalConfigFor(goalPos){
+      const saved=getConfig();
+      for(let attempt=0;attempt<12;attempt++){
+        if(attempt>0) setConfig(sampleConfig());
+        dlsSolve(goalPos);
+        const q=getConfig();
+        const reached=endEffector.getWorldPosition(new THREE.Vector3()).distanceTo(goalPos)<0.02;
+        if(reached && !configCollides(q)){ setConfig(saved); return q; }
+      }
+      setConfig(saved); return null;
+    }
+    function planAndExecute(){
+      IK.enabled=false; ikBox.checked=false; CART.active=false; TRAJ.active=false; WAY.queue.length=0;
+      clearFeedForward(); clearPlanVisuals();
+      const goalPos=target.getWorldPosition(new THREE.Vector3());
+      const qStart=getConfig();
+      const qGoal=goalConfigFor(goalPos);
+      if(!qGoal){ PLAN.status="no collision-free pose reaches the ball"; return; }
+      const r=rrtPlan(qStart,qGoal);
+      drawTree(r.nodes,r.parents);
+      if(!r.ok){ PLAN.status=r.why+` (${PLAN.lastNodes} nodes, ${PLAN.lastMs.toFixed(0)} ms)`; return; }
+      const sm=shortcut(r.path, 200);
+      PLAN.lastWaypoints=sm.length;
+      PLAN.status=`solved · ${PLAN.lastNodes} nodes · ${PLAN.lastMs.toFixed(0)} ms · ${r.path.length}→${sm.length} waypoints`;
+      drawPath(sm);
+      clearTrail();
+      WAY.queue = sm.slice(1).map(q=>q.map(v=>THREE.MathUtils.radToDeg(v)));   // the first point is where we are
+      startLeg(WAY.queue.shift());
+    }
+
+    // ---- CONTROL METRICS (step response + tracking) ----
+    let simT = 0;
+    const MET = joints.map(()=>({ lastTgt:0, idle:true, startAct:0, finalTgt:0, t0:0,
+      lastChange:-1, lastOut:0, peak:0, t10:null, t90:null, still:null, res:null }));
+    function tickMetrics(dt){
+      simT += dt;
+      joints.forEach((j,i)=>{
+        const s=j.userData, m=MET[i];
+        const tgt=THREE.MathUtils.radToDeg(s.target);
+        const act=THREE.MathUtils.radToDeg(j.rotation[s.axis]);
+
+        if(Math.abs(tgt-m.lastTgt)>0.05){
+          if(m.idle){ m.idle=false; m.startAct=act; m.t0=simT; m.peak=0; m.t10=null; m.t90=null; }
+          m.lastChange=simT; m.finalTgt=tgt; m.lastTgt=tgt; m.lastOut=simT;
+        }
+        if(m.idle) return;
+
+        const step=m.finalTgt-m.startAct;
+        if(Math.abs(step)<0.5){ m.idle=true; return; }
+        const dir=Math.sign(step), prog=(act-m.startAct)/step;
+        if(m.t10===null && prog>=0.1) m.t10=simT;
+        if(m.t90===null && prog>=0.9) m.t90=simT;
+        m.peak=Math.max(m.peak,(act-m.finalTgt)*dir);
+        const band=Math.max(0.02*Math.abs(step),0.5);
+        const inBand=Math.abs(act-m.finalTgt)<=band;
+        if(!inBand) m.lastOut=simT;
+
+        if(Math.abs(s.vel)<0.03){ if(m.still===null) m.still=simT; } else m.still=null;
+        if(simT-m.lastChange>0.3 && m.still!==null && simT-m.still>0.5){
+          m.idle=true;
+          m.res={ step, band,
+            overshoot: Math.max(0,m.peak)/Math.abs(step)*100,
+            rise: (m.t10!==null&&m.t90!==null) ? m.t90-m.t10 : null,
+            settle: inBand ? m.lastOut-m.t0 : null };
+        }
+      });
+    }
+
+    // ---- PLOT ----
+    const plotJoint={index:1}; const BUF=400;
+    const hist=joints.map(()=>({act:new Array(BUF).fill(null),tgt:new Array(BUF).fill(null)}));
+
+    // ---- RIGHT DOCK: chart + metrics (collapsible, resizable) ----
+    const PLOT_SIZE={ w:Math.min(460, Math.round(innerWidth*0.42)), h:200 };
+    const rightWrap=document.createElement("div");
+    rightWrap.style.cssText="position:fixed;top:12px;right:12px;z-index:10;display:flex;flex-direction:column;"+
+      "max-height:calc(100vh - 24px);background:rgba(10,13,19,0.92);border:1px solid rgba(231,236,243,0.16);"+
+      "border-radius:10px;font-family:monospace;color:#E7ECF3;";
+    document.body.appendChild(rightWrap);
+
+    const rightHead=document.createElement("button");
+    rightHead.style.cssText="display:flex;justify-content:space-between;align-items:center;gap:16px;"+
+      "padding:8px 14px;background:transparent;border:none;color:#93A2B4;font-family:monospace;"+
+      "font-size:12px;cursor:pointer;text-align:left;";
+    rightHead.innerHTML="<span>CHART & METRICS</span><span id='right-chev'>▾</span>";
+    rightWrap.appendChild(rightHead);
+
+    const rightBody=document.createElement("div");
+    rightBody.style.cssText="overflow:auto;border-top:1px solid rgba(231,236,243,0.12);";
+    rightWrap.appendChild(rightBody);
+
+    const plot=document.createElement("canvas");
+    plot.style.display="block";
+    rightBody.appendChild(plot); const ctx=plot.getContext("2d");
+    function sizePlot(){
+      const dpr=devicePixelRatio||1;
+      plot.width=Math.round(PLOT_SIZE.w*dpr); plot.height=Math.round(PLOT_SIZE.h*dpr);
+      plot.style.width=PLOT_SIZE.w+"px"; plot.style.height=PLOT_SIZE.h+"px";
+      rightBody.style.width=PLOT_SIZE.w+"px";
+    }
+    sizePlot();
+
+    const grip=document.createElement("div");
+    grip.title="drag to resize";
+    grip.style.cssText="position:absolute;left:0;bottom:0;width:16px;height:16px;cursor:nesw-resize;"+
+      "border-left:2px solid #4FB8FF;border-bottom:2px solid #4FB8FF;border-bottom-left-radius:10px;opacity:0.75;";
+    rightWrap.appendChild(grip);
+    grip.addEventListener("pointerdown",(e)=>{
+      e.preventDefault(); grip.setPointerCapture(e.pointerId);
+      const sx=e.clientX, sy=e.clientY, sw=PLOT_SIZE.w, sh=PLOT_SIZE.h;
+      const move=(ev)=>{
+        PLOT_SIZE.w=Math.max(220, Math.min(innerWidth-40, sw-(ev.clientX-sx)));
+        PLOT_SIZE.h=Math.max(90,  Math.min(innerHeight*0.7, sh+(ev.clientY-sy)));
+        sizePlot();
+      };
+      const up=()=>{ grip.removeEventListener("pointermove",move); grip.removeEventListener("pointerup",up); };
+      grip.addEventListener("pointermove",move); grip.addEventListener("pointerup",up);
+    });
+
+    rightHead.onclick=()=>{
+      const hid=rightBody.style.display==="none";
+      rightBody.style.display=hid?"":"none"; grip.style.display=hid?"":"none";
+      document.getElementById("right-chev").textContent=hid?"▾":"▸";
+    };
+
+    function pushSample(){ joints.forEach((j,i)=>{ const s=j.userData,h=hist[i];
+      h.act.push(THREE.MathUtils.radToDeg(j.rotation[s.axis])); h.act.shift();
+      h.tgt.push(THREE.MathUtils.radToDeg(s.target)); h.tgt.shift(); }); }
+    function drawPlot(){
+      const i=plotJoint.index,s=joints[i].userData,h=hist[i],m=MET[i];
+      const W=PLOT_SIZE.w,H=PLOT_SIZE.h,pad=24;
+      ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+      ctx.clearRect(0,0,W,H);
+      const y=(deg)=>(H-pad)-(deg-s.min)/(s.max-s.min)*(H-2*pad);
+      const x=(k)=>pad+k/(BUF-1)*(W-pad-8);
+      ctx.strokeStyle="rgba(231,236,243,0.12)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(pad,y(0)); ctx.lineTo(W-8,y(0)); ctx.stroke();
+
+      const step=m.finalTgt-m.startAct;
+      if(m.lastChange>=0 && Math.abs(step)>=0.5){
+        const band=Math.max(0.02*Math.abs(step),0.5);
+        ctx.strokeStyle="rgba(255,77,109,0.35)"; ctx.setLineDash([4,4]);
+        [m.finalTgt+band, m.finalTgt-band].forEach(v=>{
+          ctx.beginPath(); ctx.moveTo(pad,y(v)); ctx.lineTo(W-8,y(v)); ctx.stroke(); });
+        ctx.setLineDash([]);
+      }
+
+      ctx.strokeStyle="#FF4D6D"; ctx.lineWidth=1; ctx.beginPath(); let st=false;
+      h.tgt.forEach((v,k)=>{ if(v==null)return; const px=x(k),py=y(v);
+        st?ctx.lineTo(px,py):(ctx.moveTo(px,py),st=true); }); ctx.stroke();
+      ctx.strokeStyle="#4ED6A0"; ctx.lineWidth=1.5; ctx.beginPath(); st=false;
+      h.act.forEach((v,k)=>{ if(v==null)return; const px=x(k),py=y(v);
+        st?ctx.lineTo(px,py):(ctx.moveTo(px,py),st=true); }); ctx.stroke();
+      ctx.fillStyle="#93A2B4"; ctx.font="11px monospace";
+      ctx.fillText(`${s.name}  (target ─ red, actual ─ green, ±2% band ┄)`,pad,14);
+      ctx.fillText(`${s.max}°`,2,y(s.max)+4); ctx.fillText(`${s.min}°`,2,y(s.min)+4);
+    }
+
+    // ---- METRICS PANEL (under the plot) ----
+    const metBox=document.createElement("div");
+    metBox.style.cssText="box-sizing:border-box;padding:10px 14px 16px;border-top:1px solid rgba(231,236,243,0.12);"+
+      "font-family:monospace;font-size:12px;color:#E7ECF3;";
+    rightBody.appendChild(metBox);
+    function updateMetrics(){
+      const i=plotJoint.index, j=joints[i], s=j.userData, m=MET[i], h=hist[i], r=m.res;
+      let n=0,sum=0,mx=0;
+      for(let k=0;k<BUF;k++){ const a=h.act[k],t=h.tgt[k]; if(a==null||t==null) continue;
+        const e=a-t; sum+=e*e; mx=Math.max(mx,Math.abs(e)); n++; }
+      const rms=n?Math.sqrt(sum/n):0;
+      const ess=Math.abs(THREE.MathUtils.radToDeg(s.target-j.rotation[s.axis]));
+      const f=(v,u,d=2)=>v==null?"—":v.toFixed(d)+u;
+      const state=!m.idle?"<span style='color:#FF8A3D'>moving…</span>"
+                 :(r?"<span style='color:#4ED6A0'>settled</span>":"<span style='color:#93A2B4'>idle</span>");
+      const row=(k,v)=>`<div style='display:flex;justify-content:space-between;'><span style='color:#93A2B4'>${k}</span><span>${v}</span></div>`;
+      metBox.innerHTML=
+        `<div style='display:flex;justify-content:space-between;margin-bottom:6px;'>`+
+          `<span style='color:#4FB8FF'>${s.name} · step response</span>${state}</div>`+
+        `<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:3px 22px;'>`+
+          row("step size", r?f(r.step,"°",1):"—")+
+          row("overshoot", r?f(r.overshoot,"%",1):"—")+
+          row("rise time 10–90%", r?f(r.rise,"s"):"—")+
+          row("settling ±2%", r?(r.settle==null?"never in band":f(r.settle,"s")):"—")+
+          row("steady-state err", m.idle?f(ess,"°"):"—")+
+          row("RMS tracking err", f(rms,"°"))+
+          row("max tracking err", f(mx,"°"))+
+          row("motor torque τ", f(DYN_STATE.tau[i]*1000,"mN·m",1))+
+          row("gravity load G", f(DYN_STATE.G[i]*1000,"mN·m",1))+
+          row("effective inertia", DYN_STATE.M?f(DYN_STATE.M[i][i]*1e4,"×10⁻⁴ kg·m²",2):"—")+
+          row("window", (BUF*PHYS_DT*SAMPLE_EVERY).toFixed(1)+"s")+
+        `</div>`;
+    }
+    setInterval(updateMetrics, 100);
+
+    // ---- PANEL ----
+    const panelWrap=document.createElement("div");
+    panelWrap.style.cssText="position:fixed;top:12px;left:12px;max-height:calc(100vh - 110px);display:flex;flex-direction:column;"+
+      "background:rgba(22,27,36,0.9);border:1px solid rgba(231,236,243,0.16);border-radius:10px;"+
+      "font-family:monospace;color:#E7ECF3;font-size:13px;z-index:10;";
+    document.body.appendChild(panelWrap);
+
+    const panelHead=document.createElement("button");
+    panelHead.style.cssText="display:flex;justify-content:space-between;align-items:center;gap:16px;width:100%;"+
+      "padding:8px 14px;background:transparent;border:none;color:#93A2B4;font-family:monospace;"+
+      "font-size:12px;cursor:pointer;text-align:left;";
+    panelHead.innerHTML="<span>CONTROLS</span><span id='panel-chev'>▾</span>";
+    panelWrap.appendChild(panelHead);
+
+    const panel=document.createElement("div");
+    panel.style.cssText="padding:4px 14px 12px;overflow:auto;border-top:1px solid rgba(231,236,243,0.12);";
+    panelWrap.appendChild(panel);
+
+    panelHead.onclick=()=>{
+      const hidden=panel.style.display==="none";
+      panel.style.display=hidden?"":"none";
+      document.getElementById("panel-chev").textContent=hidden?"▾":"▸";
+    };
+
+    const ikRow=document.createElement("label");
+    ikRow.style.cssText="display:flex;gap:8px;align-items:center;margin-bottom:8px;color:#FF4D6D;cursor:pointer;";
+    const ikBox=document.createElement("input"); ikBox.type="checkbox";
+    ikBox.addEventListener("change",()=>{ IK.enabled=ikBox.checked; if(IK.enabled) CART.active=false; });
+    ikRow.appendChild(ikBox); ikRow.appendChild(document.createTextNode("Solve to target (IK)"));
+    panel.appendChild(ikRow);
+
+    const pickRow=document.createElement("div"); pickRow.style.cssText="margin:2px 0 8px;color:#4ED6A0;";
+    pickRow.appendChild(document.createTextNode("plot joint: "));
+    const picker=document.createElement("select");
+    joints.forEach((j,i)=>{ const o=document.createElement("option");
+      o.value=i;o.textContent=j.userData.name; if(i===plotJoint.index)o.selected=true; picker.appendChild(o); });
+    picker.addEventListener("change",()=>plotJoint.index=+picker.value);
+    pickRow.appendChild(picker); panel.appendChild(pickRow);
+
+    function section(title){ const d=document.createElement("div");
+      d.style.cssText="margin:4px 0 10px;padding:8px 0;border-top:1px solid rgba(231,236,243,0.12);";
+      const h=document.createElement("div"); h.textContent=title; h.style.cssText="color:#93A2B4;font-size:11px;margin-bottom:6px;";
+      d.appendChild(h); panel.appendChild(d); return d; }
+    function ctrlSlider(host,name,obj,key,min,max,step,color){
+      const row=document.createElement("div"); row.style.margin="5px 0";
+      const label=document.createElement("div"); label.style.color=color||"#4FB8FF";
+      label.textContent=`${name}: ${obj[key]}`;
+      const sl=document.createElement("input"); sl.type="range"; sl.min=min; sl.max=max; sl.step=step;
+      sl.value=obj[key]; sl.style.width="180px";
+      sl.addEventListener("input",()=>{ obj[key]=+sl.value; label.textContent=`${name}: ${obj[key]}`;
+        if(key==="ki") joints.forEach(j=>j.userData.integ=0); });
+      row.appendChild(label); row.appendChild(sl); host.appendChild(row);
+    }
+    function mkBtn(txt,color){ const b=document.createElement("button");
+      b.textContent=txt; b.style.cssText=`font-family:monospace;font-size:11px;color:${color};`+
+      "background:transparent;border:1px solid rgba(231,236,243,0.18);border-radius:6px;padding:5px 9px;cursor:pointer;";
+      return b; }
+
+    // --- IK solver ---
+    const ikSec=section("IK SOLVER");
+    const solverRow=document.createElement("div"); solverRow.style.cssText="margin:2px 0 6px;color:#4FB8FF;";
+    solverRow.appendChild(document.createTextNode("method: "));
+    const solverSel=document.createElement("select");
+    [["dls","Jacobian (DLS)"],["ccd","CCD"]].forEach(([v,t])=>{
+      const o=document.createElement("option"); o.value=v; o.textContent=t; solverSel.appendChild(o); });
+    solverSel.value=IK.method;
+    solverSel.addEventListener("change",()=>IK.method=solverSel.value);
+    solverRow.appendChild(solverSel); ikSec.appendChild(solverRow);
+    ctrlSlider(ikSec,"Damping λ",IKJ,"lambda",0.001,0.2,0.001);
+
+    const ctrlSec=section("CONTROLLER + DYNAMICS");
+    const modeRow=document.createElement("div"); modeRow.style.cssText="margin:2px 0 6px;color:#4FB8FF;";
+    modeRow.appendChild(document.createTextNode("control: "));
+    const modeSel=document.createElement("select");
+    [["ct","Computed torque"],["pidg","PID + gravity comp"],["pid","PID only"]].forEach(([v,t])=>{
+      const o=document.createElement("option"); o.value=v; o.textContent=t; modeSel.appendChild(o); });
+    modeSel.value=DYN.mode;
+    modeSel.addEventListener("change",()=>{ DYN.mode=modeSel.value; joints.forEach(j=>j.userData.integ=0); });
+    modeRow.appendChild(modeSel); ctrlSec.appendChild(modeRow);
+    ctrlSlider(ctrlSec,"Kp",PID,"kp",0,400,1);
+    ctrlSlider(ctrlSec,"Ki",PID,"ki",0,200,1);
+    ctrlSlider(ctrlSec,"Kd",PID,"kd",0,60,0.5);
+    ctrlSlider(ctrlSec,"Gravity",GRAV,"scale",0,1,0.05,"#FF8A3D");
+
+    // --- collision controls ---
+    const collSec=section("COLLISION");
+    const collRow=document.createElement("label");
+    collRow.style.cssText="display:flex;gap:8px;align-items:center;color:#FF4D6D;cursor:pointer;";
+    const collBox=document.createElement("input"); collBox.type="checkbox"; collBox.checked=true;
+    collBox.addEventListener("change",()=>COLL.block=collBox.checked);
+    collRow.appendChild(collBox); collRow.appendChild(document.createTextNode("block collisions"));
+    collSec.appendChild(collRow);
+    const collStatus=document.createElement("div");
+    collStatus.style.cssText="color:#93A2B4;font-size:11px;margin-top:6px;"; collSec.appendChild(collStatus);
+    setInterval(()=>{ collStatus.textContent =
+      (COLL.ground||COLL.self||COLL.obst)
+        ? "contact: "+[COLL.ground?"ground":null,COLL.self?"self":null,COLL.obst?"obstacle":null].filter(Boolean).join(" + ")
+        : "no contact"; }, 100);
+
+    // --- joint-space trajectory ---
+    const trajSec=section("JOINT TRAJECTORY  (A → B)");
+    const btnRow=document.createElement("div"); btnRow.style.cssText="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;";
+    const capA=mkBtn("Capture A","#4FB8FF"), capB=mkBtn("Capture B","#4FB8FF"), play=mkBtn("Play A→B","#4ED6A0");
+    btnRow.appendChild(capA); btnRow.appendChild(capB); btnRow.appendChild(play); trajSec.appendChild(btnRow);
+
+    const loopRow=document.createElement("label");
+    loopRow.style.cssText="display:flex;gap:8px;align-items:center;margin:4px 0 8px;color:#93A2B4;cursor:pointer;font-size:12px;";
+    const loopBox=document.createElement("input"); loopBox.type="checkbox";
+    loopBox.addEventListener("change",()=>TRAJ.loop=loopBox.checked);
+    loopRow.appendChild(loopBox); loopRow.appendChild(document.createTextNode("loop A↔B")); trajSec.appendChild(loopRow);
+
+    ctrlSlider(trajSec,"Max speed °/s",TRAJ,"vmax",10,180,5,"#4ED6A0");
+    ctrlSlider(trajSec,"Smoothness",TRAJ,"a",0.05,0.5,0.05,"#4ED6A0");
+    const trajStatus=document.createElement("div");
+    trajStatus.style.cssText="color:#93A2B4;font-size:11px;margin-top:4px;"; trajStatus.textContent="A: — , B: —";
+    trajSec.appendChild(trajStatus);
+
+    function updTrajStatus(){ trajStatus.textContent=`A: ${poseA?"set":"—"} , B: ${poseB?"set":"—"}` +
+      (TRAJ.active?`  ·  moving (T=${TRAJ.T.toFixed(2)}s)`:""); }
+    capA.onclick=()=>{ poseA=curActualDeg(); updTrajStatus(); };
+    capB.onclick=()=>{ poseB=curActualDeg(); updTrajStatus(); };
+    play.onclick=()=>{
+      if(TRAJ.active){ TRAJ.active=false; play.textContent="Play A→B"; clearFeedForward(); updTrajStatus(); return; }
+      if(!poseA||!poseB){ trajStatus.textContent="capture A and B first"; return; }
+      WAY.queue.length=0;
+      IK.enabled=false; ikBox.checked=false;
+      CART.active=false; cartBtn.textContent="Move in straight line";
+      TRAJ.goingTo="B"; startLeg(poseB); play.textContent="Stop"; updTrajStatus();
+    };
+
+    // --- motion planning ---
+    const planSec=section("MOTION PLANNING  (RRT)");
+    const planRow=document.createElement("div"); planRow.style.cssText="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;";
+    const addBox=mkBtn("Add box","#9C6CFF"), clrBox=mkBtn("Clear boxes","#93A2B4"), planBtn=mkBtn("Plan path → ball","#FFD166");
+    planRow.appendChild(addBox); planRow.appendChild(clrBox); planRow.appendChild(planBtn); planSec.appendChild(planRow);
+    const treeRow=document.createElement("label");
+    treeRow.style.cssText="display:flex;gap:8px;align-items:center;margin:4px 0 8px;color:#93A2B4;cursor:pointer;font-size:12px;";
+    const treeBox=document.createElement("input"); treeBox.type="checkbox"; treeBox.checked=true;
+    treeBox.addEventListener("change",()=>{ PLAN.showTree=treeBox.checked; treeLines.visible=treeBox.checked; });
+    treeRow.appendChild(treeBox); treeRow.appendChild(document.createTextNode("show search tree")); planSec.appendChild(treeRow);
+    ctrlSlider(planSec,"RRT step (rad)",PLAN,"stepSize",0.05,0.6,0.05,"#9C6CFF");
+    ctrlSlider(planSec,"Goal bias",PLAN,"goalBias",0,0.5,0.05,"#9C6CFF");
+    const planStatus=document.createElement("div");
+    planStatus.style.cssText="color:#93A2B4;font-size:11px;margin-top:4px;line-height:1.4;";
+    planSec.appendChild(planStatus);
+    setInterval(()=>{ planStatus.textContent=`${OBSTACLES.length} box(es) · ${PLAN.status}`; },150);
+
+    addBox.onclick=()=>{
+      const a=Math.random()*Math.PI*2, r=0.12+Math.random()*0.10;
+      const m=addObstacle(new THREE.Vector3(Math.cos(a)*r, 0.06+Math.random()*0.18, Math.sin(a)*r),
+                          new THREE.Vector3(0.07,0.07,0.07));
+      drag.getObjects().push(m);                      // obstacles are draggable too
+      PLAN.status="box added — drag it to place it";
+    };
+    clrBox.onclick=()=>{
+      const objs=drag.getObjects();
+      OBSTACLES.forEach(o=>{ const i=objs.indexOf(o); if(i>=0) objs.splice(i,1); });
+      clearObstacles(); clearPlanVisuals(); PLAN.status="idle";
+    };
+    planBtn.onclick=()=>planAndExecute();
+
+    // --- Cartesian straight-line move ---
+    const cartSec=section("STRAIGHT-LINE MOVE  (tip → red ball)");
+    const cartRow=document.createElement("div"); cartRow.style.cssText="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;";
+    const cartBtn=mkBtn("Move in straight line","#4ED6A0"), trailBtn=mkBtn("Clear trail","#93A2B4");
+    cartRow.appendChild(cartBtn); cartRow.appendChild(trailBtn); cartSec.appendChild(cartRow);
+    const trailRow=document.createElement("label");
+    trailRow.style.cssText="display:flex;gap:8px;align-items:center;margin:4px 0 8px;color:#93A2B4;cursor:pointer;font-size:12px;";
+    const trailBox=document.createElement("input"); trailBox.type="checkbox"; trailBox.checked=true;
+    trailBox.addEventListener("change",()=>TRAIL.on=trailBox.checked);
+    trailRow.appendChild(trailBox); trailRow.appendChild(document.createTextNode("show tip trail")); cartSec.appendChild(trailRow);
+    ctrlSlider(cartSec,"Tip speed m/s",CART,"speed",0.02,0.3,0.01,"#4ED6A0");
+
+    cartBtn.onclick=()=>{
+      if(CART.active){ CART.active=false; cartBtn.textContent="Move in straight line"; return; }
+      IK.enabled=false; ikBox.checked=false;
+      TRAJ.active=false; play.textContent="Play A→B"; clearFeedForward(); updTrajStatus();
+      startCartesian(); cartBtn.textContent="Stop";
+    };
+    trailBtn.onclick=()=>clearTrail();
+
+    // --- per-joint command sliders ---
+    const jointUI=[];
+    joints.forEach((joint)=>{
+      const spec=joint.userData;
+      const row=document.createElement("div"); row.style.margin="6px 0";
+      const label=document.createElement("div"); label.textContent=`${spec.name}: 0°`; label.style.color="#FF8A3D";
+      const sl=document.createElement("input"); sl.type="range"; sl.min=spec.min; sl.max=spec.max;
+      sl.value=0; sl.style.width="180px";
+      sl.addEventListener("input",()=>{ if(IK.enabled||TRAJ.active||CART.active||WAY.queue.length)return;
+        const deg=+sl.value; spec.target=THREE.MathUtils.degToRad(deg); label.textContent=`${spec.name}: ${deg}° (cmd)`; });
+      row.appendChild(label); row.appendChild(sl); panel.appendChild(row);
+      jointUI.push({sl,label,joint,spec});
+    });
+    function syncSliders(){ jointUI.forEach(({sl,label,joint,spec})=>{
+      const deg=Math.round(THREE.MathUtils.radToDeg(joint.rotation[spec.axis]));
+      sl.value=deg; label.textContent=`${spec.name}: ${deg}°`; }); }
+
+    // ---- READOUT ----
+    const readout=document.createElement("div");
+    readout.style.cssText="position:fixed;bottom:12px;left:12px;padding:10px 14px;"+
+      "background:rgba(22,27,36,0.9);border:1px solid rgba(231,236,243,0.16);border-radius:10px;"+
+      "font-family:monospace;color:#4ED6A0;font-size:13px;z-index:10;";
+    document.body.appendChild(readout);
+    const tipPos=new THREE.Vector3(),tgtPos=new THREE.Vector3();
+    function updateReadout(){
+      const w=manipulability();
+      endEffector.getWorldPosition(tipPos); target.getWorldPosition(tgtPos);
+      const dist=tipPos.distanceTo(tgtPos);
+      const reach=dist<0.01?"reached":(IK.enabled?"out of reach":"—");
+      const sing=w<2e-4?"  <span style='color:#FF4D6D'>near singular</span>":"";
+      readout.innerHTML=`tip x:${tipPos.x.toFixed(3)} y:${tipPos.y.toFixed(3)} z:${tipPos.z.toFixed(3)}   dist:${dist.toFixed(3)}  ${reach}`+
+        `<br><span style='color:#93A2B4'>manipulability w = √det(JJᵀ) = ${w.toExponential(2)}</span>${sing}`;
+    }
+
+    // ---- LOOP ----
+    function animate(){
+      requestAnimationFrame(animate);
+      controls.update();
+      const now=performance.now();
+      const frameDt=Math.min((now-_last)/1000,0.05);
+      _acc+=frameDt; _last=now;
+
+      if(TRAJ.active){
+        TRAJ.t+=frameDt;
+        const tau=Math.min(TRAJ.t/TRAJ.T,1);
+        const s=sOfTau(tau,TRAJ.a);
+        const [sd,sdd]= tau<1 ? dsOfTau(tau,TRAJ.a) : [0,0];
+        for(let i=0;i<joints.length;i++){
+          const d=TRAJ.to[i]-TRAJ.from[i];
+          const u=joints[i].userData;
+          u.target=THREE.MathUtils.degToRad(TRAJ.from[i]+d*s);
+          u.tdot =THREE.MathUtils.degToRad(d*sd/TRAJ.T);              // desired speed (rad/s)
+          u.tddot=THREE.MathUtils.degToRad(d*sdd/(TRAJ.T*TRAJ.T));    // desired acceleration (rad/s²)
+        }
+        if(tau>=1){
+          if(WAY.queue.length){ startLeg(WAY.queue.shift()); }                  // next planned waypoint
+          else if(TRAJ.loop){ TRAJ.goingTo=TRAJ.goingTo==="B"?"A":"B"; startLeg(TRAJ.goingTo==="B"?poseB:poseA); }
+          else { TRAJ.active=false; play.textContent="Play A→B"; clearFeedForward(); }
+          updTrajStatus();
+        }
+      }
+
+      // straight-line move: slide a goal point along the line, solve IK to it every frame
+      if(CART.active){
+        CART.t+=frameDt;
+        const tau=Math.min(CART.t/CART.T,1);
+        const goal=CART.from.clone().lerp(CART.to, sOfTau(tau,TRAJ.a));
+        solveIKTo(goal);
+        if(tau>=1){ CART.active=false; cartBtn.textContent="Move in straight line"; }
+      }
+
+      if(IK.enabled && !TRAJ.active && !CART.active) solveIK();
+      const safe = joints.map(j=>j.rotation[j.userData.axis]);
+      while(_acc>=PHYS_DT){ stepPhysics(PHYS_DT); tickMetrics(PHYS_DT);
+        if(++_stepCount%SAMPLE_EVERY===0) pushSample(); _acc-=PHYS_DT; }
+      const col = checkCollisions();
+      COLL.ground=col.ground; COLL.self=col.self; COLL.obst=col.obst;
+      if(col.any && COLL.block){
+        joints.forEach((j,i)=>{ j.rotation[j.userData.axis]=safe[i]; j.userData.vel=0; });
+        scene.updateMatrixWorld(true);
+      }
+      joints.forEach((j,i)=>{ const m=j.userData.linkMesh; if(m)
+        m.material.color.setHex(col.hit[i]?0xFF4D6D:0xFF8A3D); });
+      if(IK.enabled || TRAJ.active || CART.active) syncSliders();
+
+      // tip trail
+      trailLine.visible=TRAIL.on;
+      if(TRAIL.on){
+        endEffector.getWorldPosition(_trailP);
+        if(trailCount===0 || _trailP.distanceTo(_lastTrail)>0.0005){ pushTrail(_trailP); _lastTrail.copy(_trailP); }
+      }
+
+      drawPlot(); updateReadout();
+      renderer.render(scene,camera);
+    }
+    animate();
+    addEventListener("resize",()=>{ camera.aspect=innerWidth/innerHeight;
+      camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight); });
+  </script>
+</body>
+</html>
